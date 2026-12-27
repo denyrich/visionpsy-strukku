@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StrukKu — baca struk lokal, tanpa cloud</title>
+<style>
+  body{font-family:system-ui,sans-serif;margin:0;background:#f6f4ee;color:#1c1a15}
+  header{background:#14532d;color:#fff;padding:20px}
+  header h1{margin:0;font-size:28px} header p{margin:6px 0 0;opacity:.9}
+  main{max-width:980px;margin:auto;padding:18px;display:grid;gap:16px}
+  .card{background:#fff;border:1px solid #e3ddcf;border-radius:14px;padding:16px}
+  textarea{width:100%;min-height:130px;font:14px ui-monospace,monospace;box-sizing:border-box}
+  button{background:#14532d;color:#fff;border:0;border-radius:9px;padding:10px 16px;cursor:pointer}
+  button.alt{background:#fff;color:#14532d;border:1px solid #14532d}
+  table{width:100%;border-collapse:collapse} td,th{padding:8px;border-bottom:1px solid #eee;text-align:left}
+  td.num,th.num{text-align:right} tr.uncertain{background:#fff7e0}
+  .ok{color:#14532d;font-weight:700}.bad{color:#b91c1c;font-weight:700}
+  img.preview{max-width:100%;max-height:340px;border-radius:10px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  code{background:#f0ead9;padding:2px 6px;border-radius:5px}
+</style>
+</head>
+<body>
+<header>
+  <h1>🧾 StrukKu</h1>
+  <p>Foto struk warung/UMKM → item, qty, harga, total jadi JSON/CSV. Model VisionPsy2 jalan lokal — foto tidak pernah meninggalkan perangkat.</p>
+</header>
+<main>
+  <section class="card">
+    <h2>1. Foto struk</h2>
+    <div class="row">
+      <input type="file" id="photo" accept="image/*">
+      <span>atau pakai contoh:</span>
+      <button class="alt" data-sample="bersih">Struk bersih</button>
+      <button class="alt" data-sample="pudar">Struk pudar (tricky)</button>
+      <button class="alt" data-sample="nota">Nota bangunan</button>
+    </div>
+    <p><img class="preview" id="preview" alt="" hidden></p>
+    <p>Jalankan model lokal: <code>python run_visionpsy.py foto.jpg --out hasil.json --csv hasil.csv</code>
+       lalu tempel jawaban JSON model di bawah. Atau tempel teks struk langsung untuk cek parser.</p>
+  </section>
+  <section class="card">
+    <h2>2. Jawaban model / teks struk</h2>
+    <textarea id="input" placeholder='{"merchant":"WARUNG BU SARI","items":[...],"total":43000}  —  atau teks struk biasa'></textarea>
+    <p class="row"><button id="parse">Proses &amp; validasi</button>
+    <button class="alt" id="dlJson">Unduh JSON</button>
+    <button class="alt" id="dlCsv">Unduh CSV</button></p>
+  </section>
+  <section class="card" id="resultCard" hidden>
+    <h2>3. Hasil</h2>
+    <p id="merchant"></p>
+    <table><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Harga</th><th class="num">Jumlah</th><th></th></tr></thead>
+    <tbody id="rows"></tbody></table>
+    <p id="totals"></p>
+    <ul id="warnings"></ul>
+  </section>
+  <section class="card">
+    <h2>Riwayat lokal</h2>
+    <ul id="history"></ul>
+  </section>
+</main>
+<script>
+const SAMPLES = {
+ bersih: "TOKO MAKMUR JAYA\nBeras 5kg 1 x 68.000 68.000\nMinyak goreng 2L 1 x 42.000 42.000\nGula pasir 1kg 2 x 17.500 35.000\nTOTAL 145.000\nTunai 150.000\nKembali 5.000",
+ pudar: "WARUNG BU SARI\nNasi campur 2 x 15.000 30.000\nEs teh 2 x 5.000 10.000\nKerupuk? 1 x 3.000 3.000\nTOTAL 43.000",
+ nota: "NOTA - UD BERKAH\nSemen 40kg 3 x 58.000 174.000\nPasir 1 rit 1 x 250.000 250.000\nPaku 5cm 2 x 18.000 36.000\nJUMLAH 460.000"
+};
+const TOTAL_WORDS=["total","jumlah","grand total","bayar","tagihan"];
+const SKIP_WORDS=["kembali","kembalian","tunai","cash","debit","qris","terima kasih","kasir","telp","jl."];
+const moneyRe=/(?:rp\.?\s*)?(\d{1,3}(?:[.,]\d{3})+|\d+)(\s*(rb|ribu|k))?/gi;
+const parseMoney=s=>{ if(s==null) return null; if(typeof s==="number") return Math.round(s);
+  const m=String(s).match(/(?:rp\.?\s*)?(\d{1,3}(?:[.,]\d{3})+|\d+)(\s*(rb|ribu|k))?/i);
+  if(!m) return null; let v=parseInt(m[1].replace(/[.,]/g,""),10); if(m[3]) v*=1000; return v; };
+const fmt=n=>n==null?"—":"Rp"+n.toLocaleString("id-ID");
+let current=null;
+
+function validate(r){
+  r.computed_total=r.items.reduce((a,i)=>a+(i.amount||0),0);
+  r.diff=r.total==null?null:r.computed_total-r.total;
+  r.warnings=r.warnings||[];
+  r.items.forEach(i=>{ if(i.unit_price!=null && i.qty*i.unit_price!==i.amount){
+    i.uncertain=true; r.warnings.push(`${i.name}: qty x harga != jumlah`); }});
+  if(r.total==null) r.warnings.push("Total tidak terbaca dari struk");
+  else if(r.diff!==0) r.warnings.push(`Selisih aritmetika: item ${fmt(r.computed_total)} vs total struk ${fmt(r.total)}`);
+  r.ok=r.total!=null&&r.diff===0&&!r.items.some(i=>i.uncertain);
+  return r;
+}
+function parseText(text){
+  const items=[]; let total=null, merchant=null; const warnings=[];
+  text.split("\n").map(s=>s.trim()).filter(Boolean).forEach((line,idx)=>{
+    const low=line.toLowerCase();
+    const amounts=[...line.matchAll(moneyRe)].map(m=>parseMoney(m[0])).filter(a=>a!=null);
+    if(merchant===null&&idx===0&&!amounts.length){merchant=line;return;}
+    if(SKIP_WORDS.some(w=>low.includes(w))&&!TOTAL_WORDS.some(t=>low.includes(t)))return;
+    if(TOTAL_WORDS.some(t=>low.includes(t))&&amounts.length){total=amounts.at(-1);return;}
+    if(!amounts.length)return;
+    let qty=1, unit=null;
+    const qm=line.match(/(\d+)\s*[xX]\s*(?:rp\.?\s*)?([\d.,]+)/);
+    if(qm){qty=parseInt(qm[1],10);unit=parseMoney(qm[2]);}
+    let amount=amounts.at(-1);
+    if(unit!=null&&amounts.length===1)amount=qty*unit;
+    const name=line.replace(moneyRe,"").replace(/\d+\s*[xX]\b/g,"").replace(/\s+/g," ").trim(" .-:*");
+    if(!name){warnings.push("Baris tanpa nama dilewati: "+line);return;}
+    items.push({name,qty,unit_price:unit,amount,
+      uncertain:/[?~]|tidak jelas|blur|buram/.test(low)});
+  });
+  return validate({merchant,items,total,warnings});
+}
+function parseInput(raw){
+  const m=raw.match(/\{[\s\S]*\}/);
+  if(m){ try{ const d=JSON.parse(m[0]);
+    return validate({merchant:d.merchant||null,date:d.date||null,total:parseMoney(d.total),
+      warnings:[],items:(d.items||[]).map(it=>{const qty=it.qty||1;
+        const unit=parseMoney(it.unit_price??it.price);
+        let amount=parseMoney(it.amount??it.subtotal);
+        if(amount==null&&unit!=null)amount=qty*unit;
+        return{name:String(it.name||"?"),qty,unit_price:unit,amount,
+               uncertain:!!it.uncertain||amount==null};})});
+  }catch(e){} }
+  return parseText(raw);
+}
+function render(r){
+  current=r;
+  document.getElementById("resultCard").hidden=false;
+  document.getElementById("merchant").textContent=r.merchant||"(toko tidak terbaca)";
+  document.getElementById("rows").innerHTML=r.items.map(i=>
+    `<tr class="${i.uncertain?"uncertain":""}"><td>${i.name}</td><td class="num">${i.qty}</td>`+
+    `<td class="num">${fmt(i.unit_price)}</td><td class="num">${fmt(i.amount)}</td>`+
+    `<td>${i.uncertain?"⚠ cek lagi":""}</td></tr>`).join("");
+  document.getElementById("totals").innerHTML=
+    `Total struk: <b>${fmt(r.total)}</b> · Jumlah item: <b>${fmt(r.computed_total)}</b> · `+
+    (r.ok?'<span class="ok">✓ cocok</span>':'<span class="bad">perlu dicek</span>');
+  document.getElementById("warnings").innerHTML=r.warnings.map(w=>`<li>${w}</li>`).join("");
+  const h=JSON.parse(localStorage.getItem("strukku-history")||"[]");
+  h.unshift({at:new Date().toISOString(),merchant:r.merchant,total:r.total,ok:r.ok});
+  localStorage.setItem("strukku-history",JSON.stringify(h.slice(0,20)));
+  renderHistory();
+}
+function renderHistory(){
+  const h=JSON.parse(localStorage.getItem("strukku-history")||"[]");
+  document.getElementById("history").innerHTML=h.length?
+    h.map(x=>`<li>${x.at.slice(0,16).replace("T"," ")} — ${x.merchant||"?"} — ${fmt(x.total)} ${x.ok?"✓":"⚠"}</li>`).join("")
+    :"<li>Belum ada.</li>";
+}
+function download(name,content,type){
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([content],{type}));a.download=name;a.click();
+}
+document.getElementById("parse").onclick=()=>{
+  const raw=document.getElementById("input").value.trim();
+  if(raw)render(parseInput(raw));
+};
+document.querySelectorAll("[data-sample]").forEach(b=>b.onclick=()=>{
+  document.getElementById("input").value=SAMPLES[b.dataset.sample];
+  render(parseInput(SAMPLES[b.dataset.sample]));
+});
+document.getElementById("photo").onchange=e=>{
+  const f=e.target.files[0]; if(!f)return;
+  const img=document.getElementById("preview");
+  img.src=URL.createObjectURL(f); img.hidden=false;
+};
+document.getElementById("dlJson").onclick=()=>current&&
+  download("strukku.json",JSON.stringify(current,null,2),"application/json");
+document.getElementById("dlCsv").onclick=()=>{ if(!current)return;
+  const rows=[["merchant","item","qty","unit_price","amount","uncertain"],
+    ...current.items.map(i=>[current.merchant||"",i.name,i.qty,i.unit_price??"",i.amount??"",i.uncertain?"yes":""]),
+    ["","TOTAL (struk)","","",current.total??"",""],
+    ["","TOTAL (hitung)","","",current.computed_total,""]];
+  download("strukku.csv",rows.map(r=>r.join(",")).join("\n"),"text/csv"); };
+renderHistory();
+</script>
+</body>
+</html>
